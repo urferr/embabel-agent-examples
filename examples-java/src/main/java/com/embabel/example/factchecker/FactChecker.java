@@ -15,6 +15,13 @@
  */
 package com.embabel.example.factchecker;
 
+import java.time.Duration;
+import java.util.List;
+import java.util.stream.Stream;
+
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
 import com.embabel.agent.api.annotation.AchievesGoal;
 import com.embabel.agent.api.annotation.Action;
 import com.embabel.agent.api.annotation.Agent;
@@ -33,238 +40,167 @@ import com.embabel.common.ai.prompt.PromptContributor;
 import com.embabel.example.common.Effort;
 import com.fasterxml.jackson.annotation.JsonPropertyDescription;
 import com.google.common.base.Supplier;
-import org.slf4j.LoggerFactory;
-import org.springframework.boot.context.properties.ConfigurationProperties;
-
-import java.time.Duration;
-import java.util.List;
-import java.util.stream.Stream;
 
 /**
  * Non-overlapping factual assertions extracted from content.
  *
  * @param assertions
  */
-record DistinctFactualAssertions(List<String> assertions) {
-}
+record DistinctFactualAssertions(List<String> assertions) {}
 
 /**
  * Fact check of a single assertion.
  */
-record FactCheck(
-        String assertion,
-        boolean isTrue,
-        @JsonPropertyDescription("confidence in your judgment as to whether the assertion true or false. From 0-1")
-        double confidence,
-        @JsonPropertyDescription("reasoning for your scoring")
-        String reasoning,
-        @JsonPropertyDescription("Source of the fact checks, typically a LLM model")
-        String source,
-        List<InternetResource> links
-) {
-}
+record AssertionCheck(String assertion, boolean isTrue,
+		@JsonPropertyDescription("confidence in your judgment as to whether the assertion true or false. From 0-1") double confidence,
+		@JsonPropertyDescription("reasoning for your scoring") String reasoning,
+		@JsonPropertyDescription("Source of the fact checks, typically a LLM model") String source,
+		List<InternetResource> links) {}
 
-record FactChecks(
-        List<FactCheck> checks
-) {
-}
-
+record FactCheck(List<AssertionCheck> checks) {}
 
 @ConfigurationProperties("embabel.fact-checker")
-record FactCheckerProperties(
-        int reasoningWordCount,
-        List<String> trustedSources,
-        List<String> untrustedSources,
-        List<String> models,
-        List<String> extractionModels,
-        String deduplicationModel,
-        int maxConcurrency
-) {
+record FactCheckerProperties(int reasoningWordCount, List<String> trustedSources, List<String> untrustedSources,
+		List<String> models, List<String> extractionModels, String deduplicationModel, int maxConcurrency) {
 
-    LlmOptions deduplicationLlm() {
-        return LlmOptions.withModel(deduplicationModel).withThinking(Effort.LOW);
-    }
+	LlmOptions deduplicationLlm() {
+		return LlmOptions.withModel(deduplicationModel).withThinking(Effort.LOW);
+	}
 
-    /**
-     * Allows consistent exposure of relevant properties in prompts
-     */
-    PromptContributor promptContributor() {
-        return PromptContributor.fixed(
-                """
-                        Be guided by the following regarding sources:
-                        - Trusted sources: %s
-                        - Untrusted sources: %s
-                        """.formatted(
-                        String.join(", ", trustedSources),
-                        String.join(", ", untrustedSources)
-                )
-        );
-    }
+	/**
+	 * Allows consistent exposure of relevant properties in prompts
+	 */
+	PromptContributor promptContributor() {
+		return PromptContributor.fixed("""
+				Be guided by the following regarding sources:
+				- Trusted sources: %s
+				- Untrusted sources: %s
+				""".formatted(String.join(", ", trustedSources), String.join(", ", untrustedSources)));
+	}
 
 }
 
 @Agent(description = "Fact checker agent")
 class FactChecker {
 
-    private final FactCheckerProperties properties;
+	private final FactCheckerProperties properties;
 
-    public FactChecker(FactCheckerProperties properties) {
-        this.properties = properties;
-        LoggerFactory.getLogger(FactChecker.class).info("FactChecker initialized with properties: {}", properties);
-    }
+	public FactChecker(FactCheckerProperties properties) {
+		this.properties = properties;
+		LoggerFactory.getLogger(FactChecker.class).info("FactChecker initialized with properties: {}", properties);
+	}
 
-    @Action
-    DistinctFactualAssertions identifyDistinctFactualAssertions(
-            UserInput userInput,
-            ActionContext actionContext) {
-        return ConsensusBuilder
-                .returning(DistinctFactualAssertions.class)
-                .sourcedFrom(factualAssertionExtractors(userInput, actionContext).toList())
-                .withConsensusBy(this::consolidateFactualAssertions)
-                .asSubProcess(actionContext);
-    }
+	@Action
+	DistinctFactualAssertions identifyDistinctFactualAssertions(UserInput userInput, ActionContext actionContext) {
+		return ConsensusBuilder.returning(DistinctFactualAssertions.class)
+				.sourcedFrom(factualAssertionExtractors(userInput, actionContext).toList())
+				.withConsensusBy(this::consolidateFactualAssertions).asSubProcess(actionContext);
+	}
 
+	@AchievesGoal(description = "Content has been fact-checked", export = @Export(remote = true, startingInputTypes = {
+			UserInput.class }))
+	@Action
+	FactCheck runAndConsolidateFactChecks(DistinctFactualAssertions distinctFactualAssertions, ActionContext context) {
+		var llmFactChecks = properties.models().stream()
+				.flatMap(model -> factCheckWithSingleLlm(model, distinctFactualAssertions, context)).toList();
+		return ScatterGatherBuilder.returning(FactCheck.class).fromElements(AssertionCheck.class)
+				.generatedBy(llmFactChecks).consolidatedBy(this::reconcileFactChecks).asSubProcess(context);
+	}
 
-    @AchievesGoal(description = "Content has been fact-checked",
-            export = @Export(remote = true, startingInputTypes = {UserInput.class}))
-    @Action
-    FactChecks runAndConsolidateFactChecks(
-            DistinctFactualAssertions distinctFactualAssertions,
-            ActionContext context) {
-        var llmFactChecks = properties.models().stream()
-                .flatMap(model -> factCheckWithSingleLlm(model, distinctFactualAssertions, context))
-                .toList();
-        return ScatterGatherBuilder
-                .returning(FactChecks.class)
-                .fromElements(FactCheck.class)
-                .generatedBy(llmFactChecks)
-                .consolidatedBy(this::reconcileFactChecks)
-                .asSubProcess(context);
-    }
+	/**
+	 * Fact-check the distinct factual assertions using a given LLM
+	 */
+	private Stream<Supplier<AssertionCheck>> factCheckWithSingleLlm(String model,
+			DistinctFactualAssertions distinctFactualAssertions, OperationContext context) {
+		return context.parallelMap(distinctFactualAssertions.assertions(), properties.maxConcurrency(),
+				assertion -> context.ai().withLlm(LlmOptions.withModel(model).withTimeout(Duration.ofMinutes(3)))
+						.withPromptContributor(properties.promptContributor()).withToolGroup(CoreToolGroups.WEB)
+						.createObject("""
+								Given the following assertion, check if it is true or false and explain why in %d words
+								Express your confidence in your determination as a number between 0 and 1.
+								Use web tools so you can cite information to support your conclusion.
+								Use '%s' for the source field.
 
-    /**
-     * Fact-check the distinct factual assertions using a given LLM
-     */
-    private Stream<Supplier<FactCheck>> factCheckWithSingleLlm(
-            String model,
-            DistinctFactualAssertions distinctFactualAssertions,
-            OperationContext context) {
-        return context.parallelMap(distinctFactualAssertions.assertions(), properties.maxConcurrency(), assertion ->
-                        context.ai()
-                                .withLlm(LlmOptions.withModel(model).withTimeout(Duration.ofMinutes(3)))
-                                .withPromptContributor(properties.promptContributor())
-                                .withToolGroup(CoreToolGroups.WEB)
-                                .createObject(
-                                        """
-                                                Given the following assertion, check if it is true or false and explain why in %d words
-                                                Express your confidence in your determination as a number between 0 and 1.
-                                                Use web tools so you can cite information to support your conclusion.
-                                                Use '%s' for the source field.
-                                                
-                                                ASSERTION TO CHECK:
-                                                %s
-                                                """.formatted(
-                                                properties.reasoningWordCount(),
-                                                model,
-                                                assertion
-                                        ),
-                                        FactCheck.class
-                                )).stream()
-                .map(check -> () -> check);
-    }
+								ASSERTION TO CHECK:
+								%s
+								""".formatted(properties.reasoningWordCount(), model, assertion), AssertionCheck.class))
+				.stream().map(check -> () -> check);
+	}
 
-    private Stream<Supplier<DistinctFactualAssertions>> factualAssertionExtractors(UserInput userInput, ActionContext actionContext) {
-        return properties.extractionModels().stream()
-                .map(model -> () -> extractFactualAssertionsWithModel(userInput, actionContext, model));
-    }
+	private Stream<Supplier<DistinctFactualAssertions>> factualAssertionExtractors(UserInput userInput,
+			ActionContext actionContext) {
+		return properties.extractionModels().stream()
+				.map(model -> () -> extractFactualAssertionsWithModel(userInput, actionContext, model));
+	}
 
-    /**
-     * Generate distinct factual assertions from the user input using the given LLM
-     */
-    private DistinctFactualAssertions extractFactualAssertionsWithModel(UserInput userInput, ActionContext context, String model) {
-        return context.ai()
-                .withLlm(LlmOptions.withModel(model).withThinking(Effort.LOW))
-                .createObject(
-                        """
-                                Extract distinct factual assertions from the following text.
-                                The assertions may be incorrect; it is your job to identify them,
-                                not to fact-check them.
-                                
-                                The assertions may overlap, so you should
-                                return a list of distinct factual assertions, each expressed it at most %d words.
-                                
-                                If the input directs you to fact check, ignore that (that's not a fact you need worry about!)
-                                and focus on extracting factual assertions.
-                                
-                                TEXT TO ANALYZE FOLLOWS:
-                                %s
-                                """
-                                .formatted(
-                                        properties.reasoningWordCount(),
-                                        userInput.getContent()),
-                        DistinctFactualAssertions.class
-                );
-    }
+	/**
+	 * Generate distinct factual assertions from the user input using the given LLM
+	 */
+	private DistinctFactualAssertions extractFactualAssertionsWithModel(UserInput userInput, ActionContext context,
+			String model) {
+		return context.ai().withLlm(LlmOptions.withModel(model).withThinking(Effort.LOW)).createObject("""
+				Extract distinct factual assertions from the following text.
+				The assertions may be incorrect; it is your job to identify them,
+				not to fact-check them.
 
-    private DistinctFactualAssertions consolidateFactualAssertions(
-            TransformationActionContext<ResultList<DistinctFactualAssertions>, DistinctFactualAssertions> context) {
-        var allAssertions = context.getInput().getResults().stream()
-                .flatMap(result -> result.assertions().stream())
-                .distinct()
-                .toList();
-        // The prompt lives in the Jinjava template (prompts/factchecker/consolidate_assertions.jinja);
-        // 2.0.0 createObject takes (Class, Map<String, ?>) of template variables, not a literal prompt.
-        return context.ai()
-                .withLlm(properties.deduplicationLlm())
-                // Jinjava template from classpath at prompts/factchecker/consolidate_assertions.jinja
-                .rendering("factchecker/consolidate_assertions")
-                .createObject(
-                        DistinctFactualAssertions.class,
-                        java.util.Map.of(
-                                "reasoningWordCount", properties.reasoningWordCount(),
-                                "assertions", allAssertions
-                        )
-                );
-    }
+				The assertions may overlap, so you should
+				return a list of distinct factual assertions, each expressed it at most %d words.
 
-    /**
-     * Use the best LLM to reconcile the fact checks into a single list.
-     */
-    private FactChecks reconcileFactChecks(
-            TransformationActionContext<ResultList<FactCheck>, FactChecks> context) {
-        var formattedFactChecks = new StringBuilder();
-        for (var factCheck : context.getInput().getResults()) {
-            formattedFactChecks.append("Source: ").append(factCheck.source()).append("\n");
-            formattedFactChecks.append("- ").append(
-                            String.format("%s (%B with confidence %.2f from source '%s')\nReasoning: %s\nLinks:\n%s",
-                                    factCheck.assertion(), factCheck.isTrue(),
-                                    factCheck.confidence(), factCheck.source(),
-                                    factCheck.reasoning(), factCheck.links()))
-                    .append("\n\n");
-        }
-        return context.ai()
-                .withLlm(properties.deduplicationLlm().withTimeout(Duration.ofMinutes(3)))
-                .withToolGroup(CoreToolGroups.WEB)
-                .withPromptContributor(properties.promptContributor())
-                .createObject(
-                        """
-                                Your task is to reconcile different fact checks into a single list.
-                                You must decide on the quality of each check and merge useful results.
-                                Your determination should be expressed in at most %d words.
-                                
-                                Your confidence should reflect the mix of confidence levels in the checks.
-                                If the checks disagree,you may perform your own research with the given tools.
-                                Do NOT do this if the checks are consistent and all with high confidence.
-                                
-                                For each assertion, you should return a consolidated set of links, excluding only
-                                those that are duplicates or from untrusted sources.
-                                
-                                All checks:
-                                %s
-                                """
-                                .formatted(properties.reasoningWordCount(), formattedFactChecks),
-                        FactChecks.class
-                );
-    }
+				If the input directs you to fact check, ignore that (that's not a fact you need worry about!)
+				and focus on extracting factual assertions.
+
+				TEXT TO ANALYZE FOLLOWS:
+				%s
+				""".formatted(properties.reasoningWordCount(), userInput.getContent()),
+				DistinctFactualAssertions.class);
+	}
+
+	private DistinctFactualAssertions consolidateFactualAssertions(
+			TransformationActionContext<ResultList<DistinctFactualAssertions>, DistinctFactualAssertions> context) {
+		var allAssertions = context.getInput().getResults().stream().flatMap(result -> result.assertions().stream())
+				.distinct().toList();
+		// The prompt lives in the Jinjava template
+		// (prompts/factchecker/consolidate_assertions.jinja);
+		// 2.0.0 createObject takes (Class, Map<String, ?>) of template variables, not a
+		// literal prompt.
+		return context.ai().withLlm(properties.deduplicationLlm())
+				// Jinjava template from classpath at
+				// prompts/factchecker/consolidate_assertions.jinja
+				.rendering("factchecker/consolidate_assertions")
+				.createObject(DistinctFactualAssertions.class, java.util.Map.of("reasoningWordCount",
+						properties.reasoningWordCount(), "assertions", allAssertions));
+	}
+
+	/**
+	 * Use the best LLM to reconcile the fact checks into a single list.
+	 */
+	private FactCheck reconcileFactChecks(TransformationActionContext<ResultList<AssertionCheck>, FactCheck> context) {
+		var formattedFactChecks = new StringBuilder();
+		for (var factCheck : context.getInput().getResults()) {
+			formattedFactChecks.append("Source: ").append(factCheck.source()).append("\n");
+			formattedFactChecks.append("- ")
+					.append(String.format("%s (%B with confidence %.2f from source '%s')\nReasoning: %s\nLinks:\n%s",
+							factCheck.assertion(), factCheck.isTrue(), factCheck.confidence(), factCheck.source(),
+							factCheck.reasoning(), factCheck.links()))
+					.append("\n\n");
+		}
+		return context.ai().withLlm(properties.deduplicationLlm().withTimeout(Duration.ofMinutes(3)))
+				.withToolGroup(CoreToolGroups.WEB).withPromptContributor(properties.promptContributor())
+				.createObject("""
+						Your task is to reconcile different fact checks into a single list.
+						You must decide on the quality of each check and merge useful results.
+						Your determination should be expressed in at most %d words.
+
+						Your confidence should reflect the mix of confidence levels in the checks.
+						If the checks disagree,you may perform your own research with the given tools.
+						Do NOT do this if the checks are consistent and all with high confidence.
+
+						For each assertion, you should return a consolidated set of links, excluding only
+						those that are duplicates or from untrusted sources.
+
+						All checks:
+						%s
+						""".formatted(properties.reasoningWordCount(), formattedFactChecks), FactCheck.class);
+	}
 
 }
