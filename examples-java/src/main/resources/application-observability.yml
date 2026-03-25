@@ -17,9 +17,10 @@ spring:
 # Observability and tracing configuration
 management:
   tracing:
-    enabled: true
     sampling:
       probability: 1.0                 # Sample 100% of traces (use 0.1 for production)
+    export:
+      enabled: true
 
   # Zipkin configuration
   zipkin:
